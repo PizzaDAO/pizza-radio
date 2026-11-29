@@ -48,8 +48,8 @@ test('passes keep resetting when setNext picks every song (queue may never run e
     let resets = 0;
     for (let i = 0; i < 40; i++) {
         const s = band.snapshot();
-        // always vote for the last song in the folder that is not the current one
-        const pick = [...FILES].reverse().find((f) => f !== s.trackId);
+        // the vote always picks an unheard song (the last one), so the shuffle queue is never what plays
+        const pick = [...FILES].reverse().find((f) => !s.playedIds.includes(f)) || FILES.find((f) => f !== s.trackId);
         assert.strictEqual(band.setNext(pick, s.trackSeq).ok, true);
         assert.strictEqual(band.next(), pick);
         const after = band.snapshot();
