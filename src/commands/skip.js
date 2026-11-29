@@ -8,7 +8,9 @@ module.exports = {
 
     async execute(interaction) {
         try {
-            if (!state.player || state.queue.length === 0) {
+            // An API-started band keeps its queue inside state.band (state.queue stays empty).
+            const bandPlaying = state.kind === 'band' && !!state.band;
+            if (!state.player || (state.queue.length === 0 && !bandPlaying)) {
                 await interaction.reply('There are no songs playing or no songs in the queue.');
                 return;
             }

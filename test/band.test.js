@@ -34,10 +34,59 @@ test('without maxSongs the set keeps playing indefinitely, reshuffling each pass
 
 test('playedIds covers the current pass through the folder only', () => {
     const band = createBandSet({ files: FILES, shuffle: noShuffle });
-    for (let i = 0; i < 4; i++) band.next();
-    assert.strictEqual(band.snapshot().playedIds.length, 4);
-    band.next(); // new pass
-    assert.strictEqual(band.snapshot().playedIds.length, 1);
+    for (let i = 0; i < 3; i++) band.next();
+    assert.strictEqual(band.snapshot().playedIds.length, 3);
+    band.next(); // the pass is complete: a new one starts with this song
+    assert.deepStrictEqual(band.snapshot().playedIds, ['d.mp3']);
+    band.next();
+    assert.strictEqual(band.snapshot().playedIds.length, 2);
+});
+
+test('passes keep resetting when setNext picks every song (queue may never run empty)', () => {
+    const band = createBandSet({ files: FILES, shuffle: noShuffle });
+    band.next();
+    let resets = 0;
+    for (let i = 0; i < 40; i++) {
+        const s = band.snapshot();
+        // always vote for the last song in the folder that is not the current one
+        const pick = [...FILES].reverse().find((f) => f !== s.trackId);
+        assert.strictEqual(band.setNext(pick, s.trackSeq).ok, true);
+        assert.strictEqual(band.next(), pick);
+        const after = band.snapshot();
+        assert.ok(after.playedIds.length <= FILES.length);
+        if (after.playedIds.length === 1) resets++;
+    }
+    assert.ok(resets >= 5, `expected several new passes, got ${resets}`);
+});
+
+test('failed probes are cached by mtime and not re-spawned', async () => {
+    let calls = 0;
+    const exec = (b, a, o, cb) => { calls++; cb(new Error('x'), '', 'garbage'); };
+    let mtime = 1;
+    const d = createDurations({ dir: '/x', ffmpegPath: '/f', exec, statSync: () => ({ mtimeMs: mtime }) });
+    assert.strictEqual(await d.probe('a.mp3'), null);
+    assert.strictEqual(await d.probe('a.mp3'), null);
+    assert.strictEqual(calls, 1);
+    mtime = 2;
+    await d.probe('a.mp3');
+    assert.strictEqual(calls, 2);
+});
+
+test('getMany returns cached values after the wait, null for the rest, and shares one warm-up', async () => {
+    const pending = [];
+    let calls = 0;
+    const exec = (b, a, o, cb) => { calls++; pending.push(() => cb(null, '', SAMPLE)); };
+    const d = createDurations({ dir: '/x', ffmpegPath: '/f', exec, statSync: () => ({ mtimeMs: 1 }) });
+    const w1 = d.warm(['a.mp3', 'b.mp3']);
+    const w2 = d.warm(['a.mp3', 'b.mp3']);
+    assert.strictEqual(w1, w2);
+    const many = await d.getMany(['a.mp3', 'b.mp3'], 20); // cold cache: does not block past the wait
+    assert.deepStrictEqual(many, { 'a.mp3': null, 'b.mp3': null });
+    assert.strictEqual(calls, 2);
+    pending.splice(0).forEach((f) => f());
+    await w1;
+    assert.deepStrictEqual(await d.getMany(['a.mp3', 'b.mp3'], 20), { 'a.mp3': 192450, 'b.mp3': 192450 });
+    assert.strictEqual(calls, 2);
 });
 
 test('a single-file folder repeats that file forever', () => {

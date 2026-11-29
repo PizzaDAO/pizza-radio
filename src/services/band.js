@@ -42,8 +42,9 @@ function parseDurationMs(stderr) {
 
 // Duration cache keyed by file id, invalidated by mtime. All I/O is injected.
 function createDurations({ dir, ffmpegPath, exec = execFile, statSync = fs.statSync, timeoutMs = 15000 }) {
-    const cache = new Map(); // id -> { mtimeMs, durationMs }
+    const cache = new Map(); // id -> { mtimeMs, durationMs } (durationMs null = probe failed, not retried until the file changes)
     const inflight = new Map();
+    let warming = null;
 
     const mtimeOf = (id) => {
         try {
@@ -60,10 +61,14 @@ function createDurations({ dir, ffmpegPath, exec = execFile, statSync = fs.statS
         return hit.mtimeMs === mtimeOf(id) ? hit.durationMs : null;
     }
 
+    function isCached(id) {
+        const hit = cache.get(id);
+        return !!hit && hit.mtimeMs === mtimeOf(id);
+    }
+
     // Probe with ffmpeg (async). Never throws; null on any failure.
     function probe(id) {
-        const cached = get(id);
-        if (cached !== null) return Promise.resolve(cached);
+        if (isCached(id)) return Promise.resolve(get(id));
         if (inflight.has(id)) return inflight.get(id);
         const mtimeMs = mtimeOf(id);
         if (mtimeMs === null || !ffmpegPath) return Promise.resolve(null);
@@ -72,7 +77,7 @@ function createDurations({ dir, ffmpegPath, exec = execFile, statSync = fs.statS
                 // `ffmpeg -i file` prints the duration to stderr and exits 1 (no output file): that is expected.
                 exec(ffmpegPath, ['-hide_banner', '-i', path.join(dir, id)], { timeout: timeoutMs }, (err, stdout, stderr) => {
                     const durationMs = parseDurationMs(stderr || (err && err.stderr));
-                    if (durationMs !== null) cache.set(id, { mtimeMs, durationMs });
+                    cache.set(id, { mtimeMs, durationMs });
                     resolve(durationMs);
                 });
             } catch {
@@ -84,15 +89,29 @@ function createDurations({ dir, ffmpegPath, exec = execFile, statSync = fs.statS
     }
 
     // Probe several files, a few at a time.
-    async function warm(ids, concurrency = 3) {
+    // One warm-up at a time: a second caller shares the one in flight.
+    function warm(ids, concurrency = 3) {
+        if (warming) return warming;
         const queue = [...ids];
         const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
             while (queue.length) await probe(queue.shift());
         });
-        await Promise.all(workers);
+        warming = Promise.all(workers).then(() => {}).finally(() => { warming = null; });
+        return warming;
     }
 
-    return { get, probe, warm };
+    // Wait at most waitMs for the warm-up, then return whatever is cached: { id: durationMs|null }.
+    async function getMany(ids, waitMs = 2000, concurrency = 3) {
+        let timer;
+        await Promise.race([
+            warm(ids, concurrency).catch(() => {}),
+            new Promise((r) => { timer = setTimeout(r, waitMs); }),
+        ]);
+        clearTimeout(timer);
+        return Object.fromEntries(ids.map((id) => [id, get(id)]));
+    }
+
+    return { get, probe, warm, getMany };
 }
 
 function createBandSet({ files, shuffle = shuffleArray, maxSongs = null, now = Date.now, durationOf = () => null }) {
@@ -130,6 +149,12 @@ function createBandSet({ files, shuffle = shuffleArray, maxSongs = null, now = D
         startedAt = now();
         played += 1;
         if (!playedIds.includes(id)) playedIds.push(id);
+        // Whichever branch picked it: once every song has been heard, start a new pass. Votes splice songs out
+        // of the queue, so the queue alone may never run empty.
+        if (playedIds.length >= all.length) {
+            playedIds = [id];
+            queue = shuffle(all.filter((f) => f !== id));
+        }
         return id;
     }
 

@@ -418,8 +418,9 @@ function createApiServer(client) {
             if (set !== 'band') return res.status(400).json({ error: 'unknown set' });
             if (!fs.existsSync(BAND_DIR)) return res.json([]);
             const files = listAudioFiles(BAND_DIR);
-            await bandDurations.warm(files);
-            res.json(files.map((id) => ({ id, title: cleanTitle(id), durationMs: bandDurations.get(id) })));
+            // Cached durations after at most ~2 s; the rest stay null and fill in as the shared warm-up finishes.
+            const durations = await bandDurations.getMany(files, 2000);
+            res.json(files.map((id) => ({ id, title: cleanTitle(id), durationMs: durations[id] })));
         } catch (err) {
             console.error('API /songs error:', err);
             res.status(500).json({ error: err.message });
