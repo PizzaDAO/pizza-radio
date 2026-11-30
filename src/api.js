@@ -7,6 +7,20 @@ const { startMixtape } = require('./services/mixtape-service');
 const { CREWS, crewFolder } = require('./commands/crew');
 const os = require('os');
 const { createPlayback, validatePlayUrl, parseAllowedHosts } = require('./services/playback');
+const { createBandSet, createDurations, cleanTitle, listAudioFiles } = require('./services/band');
+
+const BAND_DIR = path.join(__dirname, '../songs/band');
+const bandDurations = createDurations({ dir: BAND_DIR, ffmpegPath: require('ffmpeg-static') });
+
+// Fill the duration cache for the band folder in the background (after the R2 sync, or on first use).
+function warmBandDurations() {
+    try {
+        if (!fs.existsSync(BAND_DIR)) return Promise.resolve();
+        return bandDurations.warm(listAudioFiles(BAND_DIR)).catch(() => {});
+    } catch {
+        return Promise.resolve();
+    }
+}
 
 // Download a clip to a temp file (size-capped) so a slow stream can't stall playback.
 async function downloadClip(url, maxBytes) {
@@ -243,26 +257,15 @@ function createApiServer(client) {
                 return res.status(400).json({ error: 'Voice channel not found' });
             }
 
-            const bandFolder = path.join(__dirname, '../songs/band');
+            const bandFolder = BAND_DIR;
             if (!fs.existsSync(bandFolder)) {
                 return res.status(404).json({ error: 'No band song folder found' });
             }
 
-            const supportedExtensions = ['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.wma'];
-            const allFiles = fs.readdirSync(bandFolder).filter(file =>
-                supportedExtensions.includes(path.extname(file).toLowerCase())
-            );
+            const allFiles = listAudioFiles(bandFolder);
             if (allFiles.length === 0) {
                 return res.status(404).json({ error: 'No audio files found for the band' });
             }
-
-            const shuffle = (array) => {
-                for (let i = array.length - 1; i > 0; i--) {
-                    const j = Math.floor(Math.random() * (i + 1));
-                    [array[i], array[j]] = [array[j], array[i]];
-                }
-                return array;
-            };
 
             // Stop any existing playback (and any pause timer / queued clips of the spoken updates)
             if (state.player) {
@@ -271,7 +274,7 @@ function createApiServer(client) {
                 state.player = null;
             }
             playback.takeOver({ kind: 'band', channelId });
-            state.queue = shuffle([...allFiles]);
+            state.queue = [];
 
             const connection = joinVoiceChannel({
                 channelId: channelId,
@@ -291,17 +294,22 @@ function createApiServer(client) {
             state.tag = null;
 
             const maxSongs = Number.isInteger(req.body.maxSongs) && req.body.maxSongs > 0 ? req.body.maxSongs : null;
-            let played = 0;
+            // Without maxSongs the set runs until /stop (reshuffling when the folder runs out).
+            const band = createBandSet({ files: allFiles, maxSongs, durationOf: (id) => bandDurations.get(id) });
+            band.channelId = channelId;
+            state.band = band;
 
             const playNextSong = () => {
-                if (maxSongs !== null && played >= maxSongs) {
-                    console.log(`Band played ${played} song(s), disconnecting.`);
+                const nextSong = band.next();
+                if (nextSong === null) {
+                    console.log(`Band played ${band.snapshot().played} song(s), disconnecting.`);
                     player.removeAllListeners();
                     player.stop();
                     if (state.player === player) {
                         state.player = null;
                         state.kind = null;
                         state.channelId = null;
+                        state.band = null;
                         // Queued updates in this channel take over the connection instead of leaving.
                         if (playback.handoff(connection)) return;
                     }
@@ -311,12 +319,8 @@ function createApiServer(client) {
                     }
                     return;
                 }
-                played++;
-                if (state.queue.length === 0) {
-                    state.queue = shuffle([...allFiles]);
-                }
-                const nextSong = state.queue.shift();
                 console.log(`Playing: ${nextSong}`);
+                bandDurations.probe(nextSong).catch(() => {});
                 player.play(createAudioResource(path.join(bandFolder, nextSong)));
             };
 
@@ -401,14 +405,57 @@ function createApiServer(client) {
     }
 
     app.get('/status', (req, res) => {
-        res.json(playback.status());
+        const status = playback.status();
+        // Additive: only the house band started through /play-band reports a band section.
+        const band = status.kind === 'band' && state.band && state.band.channelId === status.channelId ? state.band : null;
+        res.json({ ...status, band: band ? band.snapshot() : null });
     });
 
-    app.listen(PORT, '0.0.0.0', () => {
+    // The band folder, for choosing "play next". id is the exact file name.
+    app.get('/songs', async (req, res) => {
+        try {
+            const set = req.query.set || 'band';
+            if (set !== 'band') return res.status(400).json({ error: 'unknown set' });
+            if (!fs.existsSync(BAND_DIR)) return res.json([]);
+            const files = listAudioFiles(BAND_DIR);
+            // Cached durations after at most ~2 s; the rest stay null and fill in as the shared warm-up finishes.
+            const durations = await bandDurations.getMany(files, 2000);
+            res.json(files.map((id) => ({ id, title: cleanTitle(id), durationMs: durations[id] })));
+        } catch (err) {
+            console.error('API /songs error:', err);
+            res.status(500).json({ error: err.message });
+        }
+    });
+
+    // Queue a band song to play right after the current one (last call wins, honored once).
+    app.post('/band-next', (req, res) => {
+        try {
+            const { channelId, id, trackSeq } = req.body || {};
+            if (typeof channelId !== 'string' || !channelId) return res.status(400).json({ error: 'channelId is required' });
+            if (typeof id !== 'string' || !id) return res.status(400).json({ error: 'id is required' });
+            if (!Number.isInteger(trackSeq)) return res.status(400).json({ error: 'trackSeq must be an integer' });
+            const status = playback.status();
+            const band = state.band;
+            if (status.kind !== 'band' || !band || status.channelId !== channelId || band.channelId !== channelId) {
+                return res.status(409).json({ error: 'not-playing' });
+            }
+            const r = band.setNext(id, trackSeq);
+            if (!r.ok) {
+                if (r.reason === 'stale') return res.status(409).json({ error: 'stale', trackSeq: band.snapshot().trackSeq });
+                return res.status(400).json({ error: 'unknown song' });
+            }
+            res.json({ ok: true, queuedNext: r.queuedNext });
+        } catch (err) {
+            console.error('API /band-next error:', err);
+            res.status(500).json({ error: err.message });
+        }
+    });
+
+    app.server = app.listen(PORT, '0.0.0.0', () => {
         console.log(`Pizza Radio API listening on port ${PORT}`);
     });
 
     return app;
 }
 
-module.exports = { createApiServer };
+module.exports = { createApiServer, warmBandDurations };

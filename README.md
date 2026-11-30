@@ -60,6 +60,17 @@ Follow these steps to set up Pizza Radio:
 
 ---
 
+### 🎸 House band API (Bearer `PIZZA_RADIO_API_KEY`)
+
+- `POST /play-band {channelId, maxSongs?}`: plays `songs/band` in random order. Without `maxSongs` it keeps playing, reshuffling each pass, until `/stop`.
+- `GET /status` now also returns `band`: `{trackSeq, trackId, title, elapsedMs, durationMs, endsInMs, played, maxSongs, playedIds, queuedNext}` while the house band (started through `/play-band`) plays, otherwise `band: null`. `durationMs` and `endsInMs` are `null` if the length could not be probed (ffmpeg-static). `trackSeq` goes up by one per track. `playedIds` is the songs heard in the current pass through the folder.
+- `GET /songs?set=band` returns `[{id, title, durationMs}]`. `id` is the exact file name.
+- `POST /band-next {channelId, id, trackSeq}` queues `id` to play right after the current track (last call wins, used once). `409 not-playing` if the band is not playing in that channel, `409 stale` if `trackSeq` is not the current track, `400` if `id` is not exactly a file in `songs/band`.
+
+Tests: `npm test` (node:test).
+
+---
+
 ### 🤝 Contributing
 
 Contributions are welcome! Feel free to fork the repository, submit pull requests, or open issues for bug reports and feature suggestions.

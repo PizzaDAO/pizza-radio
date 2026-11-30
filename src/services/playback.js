@@ -110,6 +110,7 @@ function takeOver(state, { kind = null, channelId = null, clearTimer = clearTime
     state.kind = kind;
     state.channelId = channelId;
     state.tag = null;
+    state.band = null;
     state.clipIndex = 0;
     state.clipCount = 0;
 }
@@ -163,6 +164,7 @@ function createPlayback(deps) {
         state.kind = null;
         state.channelId = null;
         state.tag = null;
+        state.band = null;
         state.clipIndex = 0;
         state.clipCount = 0;
         cleanupFiles();

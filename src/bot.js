@@ -4,7 +4,7 @@ const path = require('path');
 const { Client, GatewayIntentBits, Collection } = require('discord.js');
 const { joinVoiceChannel } = require('@discordjs/voice');
 const { SlashCommandBuilder } = require('discord.js');
-const { createApiServer } = require('./api');
+const { createApiServer, warmBandDurations } = require('./api');
 const { syncSongsFromR2 } = require('./services/r2-sync');
 
 // Create a new Discord client with necessary intents
@@ -119,6 +119,7 @@ client.on('interactionCreate', async interaction => {
 (async () => {
     try {
         await syncSongsFromR2();
+        warmBandDurations(); // background, not awaited
     } catch (error) {
         console.error('R2 sync failed (continuing anyway):', error);
     }

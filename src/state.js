@@ -9,6 +9,7 @@ module.exports = {
     kind: null, // 'band' | 'crew' | 'url' | null
     channelId: null,
     tag: null,
+    band: null, // the current house band set (src/services/band.js), only while kind is 'band'
     paused: false,
     clipIndex: 0,
     clipCount: 0,
